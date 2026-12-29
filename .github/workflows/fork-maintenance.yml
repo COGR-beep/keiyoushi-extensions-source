@@ -1,0 +1,274 @@
+name: Fork Maintenance
+
+on:
+  schedule:
+    - cron: "0 14 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+
+concurrency:
+  group: fork-maintenance
+  cancel-in-progress: false
+
+jobs:
+  maintain:
+    name: Store Health, BOT_PAT, extensionLib, and Curated Sync
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      BOT_PAT: ${{ secrets.BOT_PAT }}
+      SOURCE_REPO: COGR-beep/keiyoushi-extensions-source
+      STORE_REPO: COGR-beep/keiyoushi-extensions
+      MIHON_REPO: COGR-beep/mihon
+      UPSTREAM_URL: https://github.com/keiyoushi/extensions-source.git
+      ISSUE_TITLE: "[Maintenance] Extension Store Status"
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Install protobuf
+        run: python3 -m pip install --user --upgrade protobuf
+
+      - name: Run BOT_PAT, live index.pb, and cross-repo extensionLib checks
+        run: |
+          python3 - <<'PY'
+          import base64
+          import gzip
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+          import urllib.error
+          import urllib.request
+          from pathlib import Path
+
+          sys.path.insert(0, str(Path(".github/scripts").resolve()))
+          import index_pb2
+
+          issues = []
+          cfg = json.loads(Path("fork-config.json").read_text(encoding="utf-8"))
+          store_repo = os.environ["STORE_REPO"]
+          mihon_repo = os.environ["MIHON_REPO"]
+
+          # 1. BOT_PAT check
+          bot_pat = os.environ.get("BOT_PAT", "")
+          if not bot_pat:
+              issues.append(
+                  f"**BOT_PAT secret missing**: Add a Fine-Grained PAT with Contents Read/Write on `{store_repo}` "
+                  f"to repository secrets so `build_push.yml` can publish `index.pb` and Releases."
+              )
+          else:
+              req = urllib.request.Request(
+                  f"https://api.github.com/repos/{store_repo}",
+                  headers={
+                      "Authorization": f"Bearer {bot_pat}",
+                      "Accept": "application/vnd.github+json",
+                      "User-Agent": "fork-maintenance/1.0",
+                  },
+              )
+              try:
+                  with urllib.request.urlopen(req, timeout=20) as resp:
+                      info = json.loads(resp.read().decode("utf-8"))
+                      if not info.get("permissions", {}).get("push"):
+                          issues.append(f"**BOT_PAT lacks push access** on `{store_repo}`")
+                      else:
+                          print(f"OK: BOT_PAT has push access to {store_repo}")
+              except urllib.error.URLError as exc:
+                  issues.append(f"**BOT_PAT invalid or expired** when accessing `{store_repo}`: {exc}")
+
+          # 2. Live index.pb health check
+          index_url = f"https://github.com/{store_repo}/raw/repo/index.pb"
+          try:
+              req = urllib.request.Request(index_url, headers={"User-Agent": "fork-maintenance/1.0"})
+              with urllib.request.urlopen(req, timeout=20) as resp:
+                  raw = resp.read()
+                  pb = gzip.decompress(raw)
+                  idx = index_pb2.Index()
+                  idx.ParseFromString(pb)
+                  expected_key = cfg["signing_key_sha256"]
+                  if idx.signingKey != expected_key:
+                      issues.append(
+                          f"Live `index.pb` signingKey (`{idx.signingKey[:12]}...`) does not match "
+                          f"`fork-config.json` (`{expected_key[:12]}...`) — run `build_push.yml` with `full_rebuild: true`."
+                      )
+                  elif not idx.extensionList.extensions:
+                      issues.append("Live `index.pb` contains zero extensions")
+                  else:
+                      print(f"OK: live index.pb valid ({len(idx.extensionList.extensions)} extensions)")
+          except Exception as exc:
+              issues.append(f"Live `index.pb` health check failed at `{index_url}`: {exc}")
+
+          # 3. Cross-repo extensionLib check
+          const_txt = Path("gradle/build-logic/src/main/kotlin/io/github/keiyoushi/gradle/internal/Constant.kt").read_text(encoding="utf-8")
+          m_ext = re.search(r'EXTENSION_LIB_VERSION\s*=\s*"([^"]+)"', const_txt)
+          ext_lib = float(m_ext.group(1)) if m_ext else None
+
+          loader_path = "app/src/main/java/eu/kanade/tachiyomi/extension/util/ExtensionLoader.kt"
+          api_res = subprocess.run(
+              ["gh", "api", f"repos/{mihon_repo}/contents/{loader_path}"],
+              capture_output=True,
+              text=True,
+              check=False,
+          )
+          if api_res.returncode != 0:
+              issues.append(f"Could not fetch `ExtensionLoader.kt` from `{mihon_repo}`: {api_res.stderr.strip()}")
+          else:
+              loader_txt = base64.b64decode(json.loads(api_res.stdout)["content"]).decode("utf-8")
+              m_sup = re.search(r"SUPPORTED_LIB_VERSIONS\s*=\s*listOf\(([^)]+)\)", loader_txt)
+              supported = [float(x.strip()) for x in m_sup.group(1).split(",") if x.strip()] if m_sup else []
+              if ext_lib is None or ext_lib not in supported:
+                  issues.append(f"**extensionLib mismatch**: extensions={ext_lib}, Mihon supports={supported}")
+              else:
+                  print(f"OK: extensionLib aligned ({ext_lib} in {supported})")
+
+          Path("/tmp/maintenance_issues.json").write_text(json.dumps(issues, indent=2), encoding="utf-8")
+          for item in issues:
+              print(f"ISSUE: {item}")
+          PY
+
+      - name: Check upstream for curated extension updates and open/update sync PR
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          sys.path.insert(0, str(Path(".github/scripts").resolve()))
+          import importlib.util
+          spec = importlib.util.spec_from_file_location("gen_matrix", ".github/scripts/generate-build-matrices.py")
+          gen_matrix = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(gen_matrix)
+
+          issues_path = Path("/tmp/maintenance_issues.json")
+          issues = json.loads(issues_path.read_text(encoding="utf-8"))
+          repo = os.environ["SOURCE_REPO"]
+          upstream_url = os.environ["UPSTREAM_URL"]
+
+          subprocess.run(["git", "config", "user.name", "github-actions[bot]"], check=True)
+          subprocess.run(["git", "config", "user.email", "41898282+github-actions[bot]@users.noreply.github.com"], check=True)
+          subprocess.run(["git", "remote", "add", "upstream", upstream_url], check=False)
+          subprocess.run(["git", "fetch", "upstream", "main"], check=True)
+
+          ahead = int(
+              subprocess.run(
+                  ["git", "rev-list", "--count", "main..upstream/main"],
+                  capture_output=True,
+                  text=True,
+                  check=True,
+              ).stdout.strip()
+          )
+          print(f"Upstream commits ahead of main: {ahead}")
+
+          if ahead > 0:
+              subprocess.run(["git", "checkout", "-B", "sync/upstream", "main"], check=True)
+              merge_res = subprocess.run(
+                  ["git", "merge", "--no-ff", "--no-edit", "upstream/main"],
+                  capture_output=True,
+                  text=True,
+                  check=False,
+              )
+              if merge_res.returncode != 0:
+                  conflicts = subprocess.run(
+                      ["git", "diff", "--name-only", "--diff-filter=U"],
+                      capture_output=True,
+                      text=True,
+                      check=False,
+                  ).stdout.strip()
+                  subprocess.run(["git", "merge", "--abort"], check=False)
+                  subprocess.run(["git", "checkout", "main"], check=True)
+                  issues.append(
+                      f"Upstream sync has merge conflicts ({ahead} new commit(s)). "
+                      f"Conflicting files:\n```\n{conflicts or merge_res.stdout.strip()}\n```"
+                  )
+              else:
+                  modules, _, _, is_core = gen_matrix.get_module_list("main")
+                  if not modules and not is_core:
+                      print("No curated extensions affected by upstream commits; skipping PR.")
+                      subprocess.run(["git", "checkout", "main"], check=True)
+                  else:
+                      subprocess.run(["git", "push", "--force-with-lease", "origin", "sync/upstream"], check=True)
+                      affected = "\n".join(f"- `{m}`" for m in modules) if modules else "- (core/build files updated)"
+                      pr_body = (
+                          f"Automated upstream sync from `keiyoushi/extensions-source` (**{ahead}** commit(s)).\n\n"
+                          f"### Affected curated extensions\n{affected}\n\n"
+                          "Merge to trigger `build_push.yml` for only the affected curated extensions."
+                      )
+                      existing = subprocess.run(
+                          ["gh", "pr", "list", "-R", repo, "--head", "sync/upstream", "--state", "open", "--json", "number"],
+                          capture_output=True,
+                          text=True,
+                          check=True,
+                      )
+                      prs = json.loads(existing.stdout)
+                      if prs:
+                          pr_num = str(prs[0]["number"])
+                          subprocess.run(["gh", "pr", "edit", pr_num, "-R", repo, "--body", pr_body], check=True)
+                          print(f"Updated existing sync PR #{pr_num}")
+                      else:
+                          subprocess.run(
+                              [
+                                  "gh", "pr", "create", "-R", repo,
+                                  "--base", "main", "--head", "sync/upstream",
+                                  "--title", f"Sync upstream extensions ({len(modules)} curated affected)",
+                                  "--body", pr_body,
+                              ],
+                              check=True,
+                          )
+                          print("Created new curated sync PR")
+                      subprocess.run(["git", "checkout", "main"], check=True)
+
+          issues_path.write_text(json.dumps(issues, indent=2), encoding="utf-8")
+          PY
+
+      - name: Update rolling maintenance issue
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          repo = os.environ["SOURCE_REPO"]
+          title = os.environ["ISSUE_TITLE"]
+          issues = json.loads(Path("/tmp/maintenance_issues.json").read_text(encoding="utf-8"))
+
+          subprocess.run(
+              ["gh", "label", "create", "maintenance", "-R", repo, "--color", "d93f0b", "--description", "Automated fork maintenance status", "--force"],
+              check=False,
+          )
+          res = subprocess.run(
+              ["gh", "issue", "list", "-R", repo, "--state", "open", "--search", f'"{title}" in:title', "--json", "number,title"],
+              capture_output=True,
+              text=True,
+              check=True,
+          )
+          open_issues = [i for i in json.loads(res.stdout) if i["title"] == title]
+
+          if issues:
+              body = "## Automated Extension Store Maintenance Issues\n\n" + "\n".join(f"- {item}" for item in issues)
+              if open_issues:
+                  num = str(open_issues[0]["number"])
+                  subprocess.run(["gh", "issue", "edit", num, "-R", repo, "--body", body], check=True)
+                  subprocess.run(["gh", "issue", "comment", num, "-R", repo, "--body", body], check=True)
+              else:
+                  subprocess.run(["gh", "issue", "create", "-R", repo, "--title", title, "--body", body, "--label", "maintenance"], check=True)
+              sys.exit(1)
+          elif open_issues:
+              num = str(open_issues[0]["number"])
+              subprocess.run(
+                  ["gh", "issue", "close", num, "-R", repo, "--comment", "All extension store maintenance checks are green again."],
+                  check=True,
+              )
+          print("Maintenance status: HEALTHY")
+          PY

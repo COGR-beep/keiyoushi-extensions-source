@@ -7,14 +7,51 @@ import subprocess
 import sys
 from pathlib import Path
 
+ALLOWLIST_FILE = "curated-extensions.txt"
 EXTENSION_REGEX = re.compile(r"^src/(?P<lang>\w+)/(?P<extension>\w+)")
 MULTISRC_LIB_REGEX = re.compile(r"^lib-multisrc/(?P<multisrc>\w+)")
 LIB_REGEX = re.compile(r"^lib/(?P<lib>\w+)")
 MODULE_REGEX = re.compile(r"^:src:(?P<lang>\w+):(?P<extension>\w+)$")
 PKG_NAME_REGEX = re.compile(r"""pkgName\s*=\s*["']([^"']+)["']""")
 CORE_FILES_REGEX = re.compile(
-    r"^(common/|compiler/|core/|gradle/|build\.gradle\.kts|gradle\.properties|settings\.gradle\.kts|\.github/scripts/(publish-repo\.py|index))"
+    r"^(common/|compiler/|core/|gradle/|build\.gradle\.kts|gradle\.properties|settings\.gradle\.kts|\.github/scripts/(publish-repo\.py|index)|fork-config\.json)"
 )
+
+
+def parse_allowlist(text: str) -> set[tuple[str, str]]:
+    entries: set[tuple[str, str]] = set()
+    for raw in text.splitlines():
+        line = raw.split("#", 1)[0].strip()
+        if not line:
+            continue
+        parts = line.replace(":", "/").strip("/").split("/")
+        if len(parts) == 2:
+            entries.add((parts[0], parts[1]))
+    return entries
+
+
+def load_allowlist(ref: str | None) -> set[tuple[str, str]] | None:
+    if ref is None:
+        allow_path = Path(ALLOWLIST_FILE)
+        if not allow_path.is_file():
+            return None
+        return parse_allowlist(allow_path.read_text("utf-8"))
+    result = subprocess.run(
+        ["git", "show", f"{ref}:{ALLOWLIST_FILE}"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if result.returncode != 0:
+        return set()
+    return parse_allowlist(result.stdout)
+
+
+def module_to_pair(module: str) -> tuple[str, str] | None:
+    match = MODULE_REGEX.match(module)
+    if not match:
+        return None
+    return (match.group("lang"), match.group("extension"))
 
 def run_command(command: str) -> str:
     result = subprocess.run(command, capture_output=True, text=True, shell=True)
@@ -192,6 +229,17 @@ def get_module_list(ref: str) -> tuple[list[str], list[str], list[str], bool]:
         modules.update(all_modules)
         deleted.update(all_deleted)
 
+        head_allow = load_allowlist(None)
+        if head_allow is not None:
+            modules = {
+                mod for mod in modules
+                if (pair := module_to_pair(mod)) is not None and pair in head_allow
+            }
+            deleted = {resolve_module_suffix(ref, lang, ext) for lang, ext in head_allow}
+            base_allow = load_allowlist(ref) or set()
+            for lang, ext in base_allow - head_allow:
+                deleted.add(resolve_module_suffix(ref, lang, ext))
+
         return sorted(modules), sorted(deleted), get_all_lint_modules(), True
 
     # Resolve libs that depend on the changed libs (recursively)
@@ -208,6 +256,29 @@ def get_module_list(ref: str) -> tuple[list[str], list[str], list[str], bool]:
     extensions = resolve_ext(multisrcs, libs)
     modules.update([f":src:{lang}:{extension}" for lang, extension in extensions])
     deleted.update([resolve_module_suffix(ref, lang, extension) for lang, extension in extensions])
+
+    head_allow = load_allowlist(None)
+    if head_allow is not None:
+        base_allow = load_allowlist(ref) or set()
+        added = head_allow - base_allow
+        removed = base_allow - head_allow
+
+        modules = {
+            mod for mod in modules
+            if (pair := module_to_pair(mod)) is not None and pair in head_allow
+        }
+        filtered_deleted: set[str] = set()
+        for mod in modules:
+            pair = module_to_pair(mod)
+            if pair is not None:
+                filtered_deleted.add(resolve_module_suffix(ref, pair[0], pair[1]))
+        for lang, ext in added:
+            if Path("src", lang, ext).is_dir():
+                modules.add(f":src:{lang}:{ext}")
+            filtered_deleted.add(resolve_module_suffix(ref, lang, ext))
+        for lang, ext in removed:
+            filtered_deleted.add(resolve_module_suffix(ref, lang, ext))
+        deleted = filtered_deleted
 
     lint_modules = {
         *(f":lib:{lib}" for lib in libs),

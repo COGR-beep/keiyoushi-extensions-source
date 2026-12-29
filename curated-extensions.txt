@@ -1,0 +1,4 @@
+# Curated extensions built and published to your personal extension store.
+# Use `python3 ../scripts/manage-extensions.py search <query>` to find more.
+all/mangadex
+all/mangaplus

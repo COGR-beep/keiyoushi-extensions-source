@@ -1,7 +1,18 @@
+import json
+import os
 import subprocess
 import time
+from pathlib import Path
 
-REPO_NAME = "keiyoushi/extensions"
+_CONFIG_PATH = Path(__file__).resolve().parents[2] / "fork-config.json"
+FORK_CONFIG = json.loads(_CONFIG_PATH.read_text(encoding="utf-8")) if _CONFIG_PATH.is_file() else {}
+_OWNER = FORK_CONFIG.get("github_owner", "")
+SOURCE_REPO = os.getenv("GITHUB_REPOSITORY") or (
+    f"{_OWNER}/{FORK_CONFIG['source_repo']}" if _OWNER and "source_repo" in FORK_CONFIG else ""
+)
+REPO_NAME = os.getenv("STORE_REPO") or (
+    f"{_OWNER}/{FORK_CONFIG['store_repo']}" if _OWNER and "store_repo" in FORK_CONFIG else ""
+)
 RETRY_ATTEMPTS = 4
 RETRY_BASE_DELAY = 60
 
